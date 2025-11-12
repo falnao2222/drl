@@ -1,0 +1,22 @@
+
+
+===== MODE DAILY (2025-11-11 17:55:34) =====
+
+📊 --- RÉSUMÉ DU MODE DE RÉÉQUILIBRAGE ---
+   → Train     : 1248 dates (2018-01-01 → 2022-12-31)
+   → Validation:  247 dates (2023-01-01 → 2023-12-31)
+   → Test      :  249 dates (2024-01-01 → 2024-12-31)
+
+===== MODE WEEKLY (2025-11-11 17:55:34) =====
+
+📊 --- RÉSUMÉ DU MODE DE RÉÉQUILIBRAGE ---
+   → Train     :  260 dates (2018-01-01 → 2022-12-31)
+   → Validation:   52 dates (2023-01-01 → 2023-12-31)
+   → Test      :   53 dates (2024-01-01 → 2024-12-31)
+
+===== MODE MONTHLY (2025-11-11 17:55:34) =====
+
+📊 --- RÉSUMÉ DU MODE DE RÉÉQUILIBRAGE ---
+   → Train     :   60 dates (2018-01-01 → 2022-12-31)
+   → Validation:   12 dates (2023-01-01 → 2023-12-31)
+   → Test      :   12 dates (2024-01-01 → 2024-12-31)
