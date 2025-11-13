@@ -243,6 +243,8 @@ class PortfolioEnv(gym.Env):
         self.position_units = np.zeros(self.top_k, dtype=np.float32)
         self.cash = float(self.env_cfg.initial_cash)
         self.equity_history = [(self.rebalancing_dates[0], self.cash)]
+        self.turnover_history = []
+        self.weights_history = []
         obs = self._observe_current_state()
         return obs, {}
 
@@ -290,6 +292,11 @@ class PortfolioEnv(gym.Env):
         self.cash = remaining_cash
         self.current_step += 1
         self.equity_history.append((next_date, portfolio_value))
+        self.turnover_history.append((next_date, turnover))
+        for ticker, weight in zip(tickers, weights):
+            self.weights_history.append(
+                {"date": next_date, "ticker": ticker, "weight": float(weight)}
+            )
         done = self.current_step >= self.max_steps
         next_obs = self._observe_current_state() if not done else np.zeros_like(self.observation_space.low)
         info = {
@@ -312,6 +319,13 @@ class PortfolioEnv(gym.Env):
     def close(self):
         if hasattr(self, "execution"):
             self.execution.flush()
+        self._export_weights = getattr(self, "weights_history", [])
+
+    def get_weights_history(self):
+        return self.weights_history
+
+    def get_turnover_history(self):
+        return self.turnover_history
 
     # ------------------------------------------------------------------ #
     # Construction utilitaire

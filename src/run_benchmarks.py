@@ -43,6 +43,20 @@ def main():
             run_dir = os.path.join(cfg.paths.output_dir, "runs", name, mode)
             os.makedirs(run_dir, exist_ok=True)
             df.to_csv(os.path.join(run_dir, "equity_curve.csv"), index=False)
+            if result.weights:
+                weights_records = []
+                for entry in result.weights:
+                    date = entry.get("date")
+                    for ticker, weight in entry.items():
+                        if ticker == "date":
+                            continue
+                        weights_records.append({"date": date, "ticker": ticker, "weight": weight})
+                if weights_records:
+                    pd.DataFrame(weights_records).to_csv(os.path.join(run_dir, "weights_history.csv"), index=False)
+            if result.turnover:
+                pd.DataFrame({"date": result.turnover_dates, "turnover": result.turnover}).to_csv(
+                    os.path.join(run_dir, "turnover.csv"), index=False
+                )
             metrics = compute_metrics(df["equity"].tolist(), df["return"].tolist(), result.turnover, mode)
             with open(os.path.join(run_dir, "metrics.json"), "w", encoding="utf-8") as f:
                 json.dump(metrics.__dict__, f, indent=2)

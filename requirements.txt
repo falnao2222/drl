@@ -1,0 +1,14 @@
+arch==6.3.0
+gymnasium==0.29.1
+joblib==1.4.2
+matplotlib==3.8.4
+networkx==3.2.1
+numpy==1.26.4
+pandas==2.2.2
+pyvinecopulib==0.6.5
+scikit-learn==1.4.2
+scipy==1.11.4
+streamlit==1.34.0
+ta==0.11.0
+torch==2.2.2
+tqdm==4.66.4

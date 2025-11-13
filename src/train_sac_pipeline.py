@@ -57,6 +57,12 @@ def run_variant(cfg: GlobalConfig, mode: str, variant: Variant, total_steps: int
     equity_df = pd.DataFrame(env.equity_history, columns=["date", "equity"])
     equity_df["return"] = equity_df["equity"].pct_change().fillna(0.0)
     equity_df.to_csv(os.path.join(run_dir, "equity_curve.csv"), index=False)
+    weights = pd.DataFrame(env.get_weights_history())
+    if not weights.empty:
+        weights.to_csv(os.path.join(run_dir, "weights_history.csv"), index=False)
+    turnover = pd.DataFrame(env.get_turnover_history(), columns=["date", "turnover"])
+    if not turnover.empty:
+        turnover.to_csv(os.path.join(run_dir, "turnover.csv"), index=False)
     env.close()
 
 

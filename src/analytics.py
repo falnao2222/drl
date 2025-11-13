@@ -17,8 +17,10 @@ import pandas as pd
 @dataclass
 class Metrics:
     total_return: float
+    annualized_return: float
     volatility: float
     sharpe: float
+    sortino: float
     max_drawdown: float
     cvar_95: float
     turnover: float
@@ -33,6 +35,11 @@ def compute_metrics(equity: List[float], returns: List[float], turnover: List[fl
     mean = ret_array.mean()
     vol = ret_array.std() * np.sqrt(ann_factor)
     sharpe = mean / (ret_array.std() + 1e-8) * np.sqrt(ann_factor)
+    downside = ret_array[ret_array < 0]
+    sortino = (
+        mean / (downside.std() + 1e-8) * np.sqrt(ann_factor) if downside.size > 0 else sharpe
+    )
+    annualized_return = (1 + ret_array).prod() ** (ann_factor / max(1, len(ret_array))) - 1
     equity_arr = np.array(equity)
     cummax = np.maximum.accumulate(equity_arr)
     drawdown = (equity_arr - cummax) / (cummax + 1e-8)
@@ -43,8 +50,10 @@ def compute_metrics(equity: List[float], returns: List[float], turnover: List[fl
     avg_turnover = float(np.mean(turnover)) if turnover else 0.0
     return Metrics(
         total_return=float(total_return),
+        annualized_return=float(annualized_return),
         volatility=float(vol),
         sharpe=float(sharpe),
+        sortino=float(sortino),
         max_drawdown=float(max_dd),
         cvar_95=float(cvar),
         turnover=avg_turnover,
@@ -74,8 +83,10 @@ def summarize_runs(run_dir: str) -> pd.DataFrame:
                     "variant": variant,
                     "mode": mode,
                     "total_return": metrics.total_return,
+                    "annualized_return": metrics.annualized_return,
                     "volatility": metrics.volatility,
                     "sharpe": metrics.sharpe,
+                    "sortino": metrics.sortino,
                     "max_drawdown": metrics.max_drawdown,
                     "cvar_95": metrics.cvar_95,
                     "turnover": metrics.turnover,

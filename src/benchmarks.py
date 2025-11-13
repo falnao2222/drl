@@ -32,6 +32,7 @@ class StrategyResult:
     equity: List[float]
     weights: List[Dict[str, float]]
     turnover: List[float]
+    turnover_dates: List[pd.Timestamp]
 
 
 def _load_prices(cfg: GlobalConfig) -> pd.DataFrame:
@@ -58,6 +59,7 @@ def _simulate(close: pd.DataFrame, schedule: Dict[pd.Timestamp, List[str]], weig
     equity = []
     weights_hist = []
     turnover_hist = []
+    turnover_dates = []
     current_weights = pd.Series(0.0, index=close.columns)
     wealth = initial_cash
 
@@ -76,14 +78,17 @@ def _simulate(close: pd.DataFrame, schedule: Dict[pd.Timestamp, List[str]], weig
             portfolio_ret = float(np.dot(current_weights.values, row.values))
             wealth *= (1 + portfolio_ret)
             equity.append((date, wealth))
-        weights_hist.append({k: float(v) for k, v in current_weights[current_weights > 0].items()})
+        weights_hist.append(
+            {"date": end, **{k: float(v) for k, v in current_weights[current_weights > 0].items()}}
+        )
         turnover_hist.append(turnover)
+        turnover_dates.append(end)
 
     if not equity:
-        return StrategyResult(dates=[], equity=[], weights=[], turnover=[])
+        return StrategyResult(dates=[], equity=[], weights=[], turnover=[], turnover_dates=[])
 
     dates, values = zip(*equity)
-    return StrategyResult(list(dates), list(values), weights_hist, turnover_hist)
+    return StrategyResult(list(dates), list(values), weights_hist, turnover_hist, turnover_dates)
 
 
 def equal_weight_strategy(tickers: List[str], _history: pd.DataFrame) -> pd.Series:
