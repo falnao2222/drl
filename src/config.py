@@ -1,6 +1,10 @@
-# =============================================================================
-# CONFIGURATION DU PROJET BRVM DYNAMIC PORTFOLIO MANAGEMENT
-# =============================================================================
+"""
+Configuration centrale du projet BRVM Dynamic Portfolio Management.
+
+Toutes les constantes requises par les modules (stock picking, copules,
+environnement RL, etc.) sont regroupées ici afin d'assurer une source
+unique de vérité et éviter les paramètres dispersés.
+"""
 
 import os
 import torch
@@ -30,7 +34,22 @@ os.makedirs(LOG_PATH, exist_ok=True)
 # 2️⃣ CLASSES DE CONFIGURATION
 # -----------------------------------------------------------------------------
 @dataclass
+class PathConfig:
+    """Chemins d'entrée/sortie standardisés pour l'ensemble du projet."""
+
+    project_root: str = BASE_PATH
+    data_dir: str = DATA_PATH
+    processed_dir: str = PROCESSED_PATH
+    output_dir: str = OUTPUT_PATH
+    log_dir: str = LOG_PATH
+    copula_output_dir: str = COPULA_OUTPUT_PATH
+    copula_log_dir: str = COPULA_LOG_PATH
+
+
+@dataclass
 class DataConfig:
+    """Paramètres relatifs aux jeux de données et fichiers sérialisés."""
+
     base_path: str = DATA_PATH
     processed_path: str = PROCESSED_PATH
     all_data_file: str = "all_data.pkl"
@@ -41,6 +60,8 @@ class DataConfig:
 
 @dataclass
 class StockPickingConfig:
+    """Configuration du module de sélection dynamique d'actifs."""
+
     top_k: int = 10
     window_size_weeks: int = 12
     weights: dict = field(default_factory=lambda: {
@@ -53,6 +74,8 @@ class StockPickingConfig:
 
 @dataclass
 class EnvironmentConfig:
+    """Paramètres financiers de l'environnement RL (coûts, CVaR, etc.)."""
+
     cvar_lambda: float = 0.1
     transaction_cost: float = 0.01
     initial_cash: float = 1_000_000
@@ -62,6 +85,8 @@ class EnvironmentConfig:
 
 @dataclass
 class SACConfig:
+    """Hyperparamètres principaux de l'agent Soft Actor-Critic."""
+
     gamma: float = 0.99
     tau: float = 0.005
     alpha: float = 0.2
@@ -77,6 +102,8 @@ class SACConfig:
 
 @dataclass
 class ExperimentConfig:
+    """Découpage temporel et options de suivi lors des expériences."""
+
     periods: dict = field(default_factory=lambda: {
         "train": {"start": "2018-01-01", "end": "2022-12-31"},
         "validation": {"start": "2023-01-01", "end": "2023-12-31"},
@@ -92,7 +119,7 @@ class ExperimentConfig:
 # -----------------------------------------------------------------------------
 @dataclass
 class CopulaConfig:
-    """Paramètres GARCH / Copule / EVT"""
+    """Paramètres GARCH / Copule / EVT."""
 
     # === Chemins ===
     copula_log_dir: str = COPULA_LOG_PATH
@@ -102,8 +129,8 @@ class CopulaConfig:
     # === Fenêtres et fichiers selon la fréquence ===
     windows: dict = field(default_factory=lambda: {
         "daily": 252,
-        "weekly": 104,
-        "monthly": 36
+        "weekly": 156,   # ~3 ans pour capturer les cycles BRVM
+        "monthly": 60    # 5 ans pour la faible liquidité
     })
     file_map: dict = field(default_factory=lambda: {
         "daily": "all_data.pkl",
@@ -135,7 +162,7 @@ class CopulaConfig:
     ])
     copula_selection_criterion: str = "bic"
     copula_tree_criterion: str = "tau"
-    tau_threshold: float = 0.2
+    tau_threshold: float = 0.08
     num_threads: int = 4
 
     # === EVT / KDE ===
@@ -159,6 +186,8 @@ class CopulaConfig:
 # -----------------------------------------------------------------------------
 @dataclass
 class GlobalConfig:
+    """Agrégateur regroupant toutes les sous-configurations du projet."""
+
     project_name: str = "BRVM_RL_Portfolio"
     device: str = field(default_factory=lambda: (
         "cuda" if torch.cuda.is_available()
@@ -166,6 +195,8 @@ class GlobalConfig:
         else "cpu"
     ))
     seed: int = 42
+
+    paths: PathConfig = field(default_factory=PathConfig)
 
     data: DataConfig = field(default_factory=DataConfig)
     stock_picking: StockPickingConfig = field(default_factory=StockPickingConfig)
@@ -178,6 +209,7 @@ class GlobalConfig:
 # 5️⃣ INITIALISATION SELON LA FRÉQUENCE
 # -----------------------------------------------------------------------------
 def get_config(mode: str = "daily") -> GlobalConfig:
+    """Retourne la configuration complète adaptée à la fréquence demandée."""
     cfg = GlobalConfig()
     if mode not in cfg.stock_picking.rebalancing_modes:
         raise ValueError(

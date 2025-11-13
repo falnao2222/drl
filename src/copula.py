@@ -8,6 +8,7 @@
 import os
 import warnings
 import pickle
+import re
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -38,6 +39,13 @@ plt.rcParams.update({
 
 
 warnings.filterwarnings("ignore")
+
+
+def sanitize_name(name) -> str:
+    """Convertit un identifiant (ticker, tuple MultiIndex) en nom de fichier sûr."""
+    text = str(name)
+    text = text.replace(" ", "_")
+    return re.sub(r"[^A-Za-z0-9_\-]+", "_", text)
 
 # ==========================================================
 # === CHARGEMENT DYNAMIQUE DE LA CONFIGURATION ============
@@ -175,46 +183,58 @@ def select_best_garch_model(returns: pd.Series, cfg, period: str, date: datetime
 def simulate_from_garch(model, n=1000, debug=False):
     """
     Simule des rendements bruts à partir d’un modèle GARCH déjà ajusté.
-    Retourne les rendements simulés et les résidus standardisés correspondants.
+    Si la simulation échoue (trop peu de points valides), réessaye avec moins
+    de pas pour éviter de bloquer le pipeline.
     """
-    try:
-        sim = model.model.simulate(model.params, nobs=n)
+    n = max(50, int(n))
+    attempts = []
+    for ratio in [1.0, 0.75, 0.5, 0.25]:
+        candidate = max(50, int(n * ratio))
+        if candidate not in attempts:
+            attempts.append(candidate)
 
-        # Données simulées brutes et volatilités
-        data_sim = np.array(sim["data"], dtype=float)
-        vol_sim = np.array(sim["volatility"], dtype=float)
+    last_error = None
+    for n_obs in attempts:
+        if not topk:
+            log_debug(mode, date, "WARN", "Top-K vide pour cette date",
+                      log_dir=log_dir, debug=cfg.debug_mode)
+            continue
 
-        # Nettoyage
-        mask = np.isfinite(data_sim) & np.isfinite(vol_sim) & (vol_sim > 0)
-        data_sim = data_sim[mask]
-        vol_sim = vol_sim[mask]
+        try:
+            sim = model.model.simulate(model.params, nobs=n_obs)
+            data_sim = np.array(sim["data"], dtype=float)
+            vol_sim = np.array(sim["volatility"], dtype=float)
 
-        if len(data_sim) < 10:
-            raise ValueError("Trop peu de données simulées valides.")
+            mask = np.isfinite(data_sim) & np.isfinite(vol_sim) & (vol_sim > 0)
+            data_sim = data_sim[mask]
+            vol_sim = vol_sim[mask]
 
-        # Résidus standardisés simulés
-        resid_std = data_sim / vol_sim
-        resid_std = resid_std[np.isfinite(resid_std)]
+            if len(data_sim) < 10:
+                raise ValueError("Trop peu de données simulées valides.")
 
-        # 🔧 Normalisation (même échelle que rendements réels)
-        data_sim = (data_sim - np.mean(data_sim)) / np.std(data_sim)
-        resid_std = (resid_std - np.mean(resid_std)) / np.std(resid_std)
+            resid_std = data_sim / vol_sim
+            resid_std = resid_std[np.isfinite(resid_std)]
 
-        if debug:
-            print(f"[GARCH Sim] {len(data_sim)} points générés — "
-                  f"μ={np.mean(data_sim):.6f}, σ={np.std(data_sim):.6f}")
+            if debug:
+                print(
+                    f"[GARCH Sim] {len(data_sim)} pts générés (nobs={n_obs}) — "
+                    f"μ={np.mean(data_sim):.6f}, σ={np.std(data_sim):.6f}"
+                )
+            return resid_std, data_sim
+        except Exception as err:
+            last_error = err
+            if debug:
+                print(f"[WARN] Simulation GARCH échouée (nobs={n_obs}) : {err}")
+            continue
 
-        return resid_std, data_sim
-
-    except Exception as e:
-        raise RuntimeError(f"Échec simulation GARCH : {e}")
+    raise RuntimeError(f"Échec simulation GARCH après tentatives : {last_error}")
 
 
 
-def kde_evt_mixture(data, cfg, debug=False):
+def augment_with_evt(data, cfg, debug=False):
     """
-    Mélange des densités empiriques (KDE) et des queues extrêmes (EVT)
-    pour corriger la sous-estimation des risques extrêmes dans les rendements simulés.
+    Étend une série de résidus par KDE + EVT pour capturer correctement les queues.
+    Retourne un échantillon enrichi conservant la moyenne/variance initiales.
     """
     try:
         data = np.array(data, dtype=float)
@@ -256,6 +276,48 @@ def kde_evt_mixture(data, cfg, debug=False):
         if debug:
             print(f"Erreur mixture EVT: {e}")
         return data, []
+
+
+def build_empirical_transform(samples: np.ndarray) -> dict:
+    """
+    Construit un transformateur empirique (CDF / inverse) à partir d'un échantillon.
+
+    Args:
+        samples: Résidus standardisés (potentiellement étendus par EVT/KDE).
+
+    Returns:
+        dict contenant les points triés et leur CDF associée.
+    """
+    samples = np.asarray(samples, dtype=float)
+    samples = samples[np.isfinite(samples)]
+    if len(samples) < 5:
+        raise ValueError("Échantillon trop court pour construire la CDF empirique.")
+
+    sorted_vals = np.sort(samples)
+    cdf_vals = np.linspace(1.0 / (len(sorted_vals) + 1), len(sorted_vals) / (len(sorted_vals) + 1), len(sorted_vals))
+    return {"sorted": sorted_vals, "cdf": cdf_vals}
+
+
+def residuals_to_uniform(residuals: np.ndarray, transform: dict) -> np.ndarray:
+    """Projette des résidus sur [0,1] via la CDF empirique."""
+    return np.interp(
+        residuals,
+        transform["sorted"],
+        transform["cdf"],
+        left=1e-6,
+        right=1 - 1e-6,
+    )
+
+
+def uniform_to_residual(u: np.ndarray, transform: dict) -> np.ndarray:
+    """Projette des pseudo-observations U(0,1) vers l'espace des résidus."""
+    return np.interp(
+        u,
+        transform["cdf"],
+        transform["sorted"],
+        left=transform["sorted"][0],
+        right=transform["sorted"][-1],
+    )
 
 # ==========================================================
 # === AJUSTEMENT ET VISUALISATION R-VINE COPULE ============
@@ -406,9 +468,8 @@ def visualize_vine_structure(cop, tickers, tau_mat, date, period, cfg, debug=Fal
         for i in range(n):
             for j in range(i + 1, n):
                 tau = abs(tau_mat[i, j])
-                if tau > cfg.tau_threshold:
-                    fam = pair_families.get((i, j), pair_families.get((j, i), "?"))
-                    G.add_edge(i, j, weight=tau, family=fam)
+                fam = pair_families.get((i, j), pair_families.get((j, i), "?"))
+                G.add_edge(i, j, weight=tau, raw_tau=tau_mat[i, j], family=fam)
 
         # === Étape 3 : Visualisation ===
         plt.style.use("seaborn-v0_8-whitegrid")
@@ -422,18 +483,35 @@ def visualize_vine_structure(cop, tickers, tau_mat, date, period, cfg, debug=Fal
         nx.draw_networkx_labels(G, pos, {i: tickers[i] for i in range(n)},
                                 font_size=9, font_weight="bold", ax=ax)
 
-        edges = G.edges(data=True)
-        weights = [d["weight"] for (_, _, d) in edges]
-        nx.draw_networkx_edges(G, pos, width=[2 + 4*w for w in weights],
-                               edge_color=weights, edge_cmap=plt.cm.RdYlGn, ax=ax, alpha=0.8)
+        edges = list(G.edges(data=True))
+        if not edges:
+            log_debug(period, date, "WARN", "Aucune arête détectée dans le graphe R-Vine",
+                      log_dir=cfg.copula_log_dir, debug=debug)
+            return None
 
-        for (u, v, d) in edges:
+        weights = [d["weight"] for (_, _, d) in edges] or [0.0]
+        max_weight = max(weights) if weights else 1.0
+        normalized_weights = [max(0.1, (w / max_weight) if max_weight > 0 else 0.1) for w in weights]
+        nx.draw_networkx_edges(
+            G,
+            pos,
+            width=[1.5 + 3 * w for w in weights],
+            edge_color=weights,
+            edge_cmap=plt.cm.RdYlGn,
+            ax=ax,
+            alpha=0.85,
+        )
+
+        for ((u, v, d), norm_w) in zip(edges, normalized_weights):
             fam = d.get("family", "?")
             x = (pos[u][0] + pos[v][0]) / 2
             y = (pos[u][1] + pos[v][1]) / 2
             ax.text(x, y, fam,
-                    fontsize=8, color="black", ha="center", va="center",
-                    bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="gray", alpha=0.7),
+                    fontsize=8,
+                    color="black",
+                    ha="center",
+                    va="center",
+                    bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="gray", alpha=0.4 + 0.4 * norm_w),
                     path_effects=[pe.withStroke(linewidth=1.2, foreground="white")])
 
         sm = plt.cm.ScalarMappable(cmap=plt.cm.RdYlGn)
@@ -475,16 +553,15 @@ from joblib import Parallel, delayed
 # ==========================================================
 def process_period(mode: str):
     """
-    Exécute le pipeline complet de modélisation copule pour une fréquence donnée :
-    - Chargement des top-k actifs sélectionnés
-    - Ajustement ARMA–GARCH par actif (en parallèle)
-    - Simulation + mixture EVT
-    - Ajustement R-Vine Copule
+    Pipeline copule complet pour une fréquence donnée :
+        1. Chargement des top-k DataFrame
+        2. Ajustement ARMA-GARCH + estimation des marges (résidus → U)
+        3. Ajustement R-Vine sur les résidus uniformisés
+        4. Diagnostics + visualisations + simulations
     """
     config, cfg = load_mode_config(mode)
     data_dir = config.data.processed_path
     log_dir = cfg.copula_log_dir
-    out_dir = cfg.copula_output_dir
 
     path_topk = os.path.join(data_dir, f"topk_{mode}.pkl")
     path_all = os.path.join(data_dir, cfg.file_map.get(mode, "all_data.pkl"))
@@ -494,27 +571,52 @@ def process_period(mode: str):
         return
 
     with open(path_topk, "rb") as f:
-        topk_dict = pickle.load(f)
+        topk_df = pickle.load(f)
+    if isinstance(topk_df, dict):
+        topk_series = pd.Series(topk_df)
+    else:
+        topk_df = pd.DataFrame(topk_df)
+        if "Mode" in topk_df.columns:
+            topk_df["Mode"] = topk_df["Mode"].astype(str).str.lower()
+            topk_df = topk_df[topk_df["Mode"] == mode.lower()]
+        topk_df["Date"] = pd.to_datetime(topk_df["Date"])
+
+        def _merge_lists(values):
+            merged = []
+            for val in values:
+                if isinstance(val, (list, tuple, set)):
+                    merged.extend(list(val))
+                else:
+                    merged.append(val)
+            return sorted(set(merged))
+
+        topk_series = topk_df.groupby("Date")["Tickers"].apply(_merge_lists)
+
+    topk_series = topk_series.sort_index()
+
     with open(path_all, "rb") as f:
         all_prices = pickle.load(f)
-
     all_results = {}
     window = cfg.windows[mode]
 
-    for date, topk in tqdm(topk_dict.items(), desc=f"Copula {mode.upper()}"):
+    for date, topk in tqdm(topk_series.items(), desc=f"Copula {mode.upper()}"):
         try:
-            log_debug(mode, date, "INFO",
-                      f"🗓️ Traitement de {len(topk)} tickers pour {date.date()}",
-                      log_dir=log_dir, debug=cfg.debug_mode)
+            log_debug(
+                mode, date, "INFO",
+                f"🗓️ Traitement de {len(topk)} tickers pour {pd.Timestamp(date).date()}",
+                log_dir=log_dir, debug=cfg.debug_mode
+            )
 
-            tickers = [c for c in all_prices.columns
-                       if isinstance(c, tuple) and c[0] in topk and c[1] == "Close"]
+            tickers = [
+                c for c in all_prices.columns
+                if isinstance(c, tuple) and c[0] in topk and c[1] == "Close"
+            ]
             if len(tickers) < 3:
                 log_debug(mode, date, "WARN", "Moins de 3 tickers valides – ignoré",
                           log_dir=log_dir, debug=cfg.debug_mode)
                 continue
 
-            idx = all_prices.index.get_indexer([date], method="ffill")
+            idx = all_prices.index.get_indexer([pd.Timestamp(date)], method="ffill")
             if idx[0] == -1:
                 continue
 
@@ -529,110 +631,126 @@ def process_period(mode: str):
                 log_debug(mode, date, "WARN", "Rendements vides après nettoyage",
                           log_dir=log_dir, debug=cfg.debug_mode)
                 continue
-            print(f"[{mode.upper()}] {date.date()} — {len(rets.columns)} actifs, {len(rets)} rendements")
-            print(rets.head())
-            # ==============================================================
-            # === ⚙️ TRAITEMENT PARALLÈLE DES ACTIFS ======================
-            # ==============================================================
+
             def process_single_asset(col):
-                """
-                Traite un actif individuellement (GARCH → Simulation → EVT → Graphiques)
-                """
+                """Gère tout le pipeline GARCH + marges pour un actif."""
+                asset_name = str(col)
                 try:
                     r = rets[col].dropna()
-                    if len(r) < 50 or np.isclose(r.std(), 0):
+                    if len(r) < 30 or np.isclose(r.std(), 0):
                         log_debug(mode, date, "WARN", "Série ignorée (trop courte/plate)",
-                                  col, log_dir=log_dir, debug=cfg.debug_mode)
-                        return None, None
+                                  asset_name, log_dir=log_dir, debug=cfg.debug_mode)
+                        return None
 
-                    # === Sélection du meilleur modèle GARCH
-                    model, resid, (p, q), gtype, bic = select_best_garch_model(
-                        r, cfg, mode, date, str(col), log_dir, debug=cfg.debug_mode)
+                    model, resid, _, _, _ = select_best_garch_model(
+                        r, cfg, mode, date, asset_name, log_dir, debug=cfg.debug_mode
+                    )
                     if model is None:
-                        return None, None
+                        return None
 
                     resid = pd.Series(resid).replace([np.inf, -np.inf], np.nan).dropna()
+                    resid_values = resid.values.astype(float)
 
-                    # 🔍 Logger rendements et résidus
-                    log_debug(mode, date, "INFO",
-                              f"{col}: {len(r)} rendements réels, µ={r.mean():.6f}, σ={r.std():.6f}",
-                              col, log_dir=log_dir, debug=cfg.debug_mode)
-                    log_debug(mode, date, "INFO",
-                              f"{col}: {len(resid)} résidus standardisés, µ={resid.mean():.6f}, σ={resid.std():.6f}",
-                              col, log_dir=log_dir, debug=cfg.debug_mode)
+                    resid_aug, _ = augment_with_evt(resid_values, cfg, debug=cfg.debug_mode)
+                    transform = build_empirical_transform(resid_aug)
 
-                    # === Simulation + EVT
-                    resid_sim, rets_sim = simulate_from_garch(model, n=cfg.num_scenarios, debug=cfg.debug_mode)
-                    mix_rets, _ = kde_evt_mixture(rets_sim, cfg, debug=cfg.debug_mode)
+                    try:
+                        resid_sim, rets_sim = simulate_from_garch(
+                            model, n=cfg.num_scenarios, debug=cfg.debug_mode
+                        )
+                    except RuntimeError as sim_err:
+                        log_debug(
+                            mode,
+                            date,
+                            "WARN",
+                            f"Simulation impossible pour {asset_name} : {sim_err}",
+                            asset_name,
+                            log_dir=log_dir,
+                            debug=cfg.debug_mode,
+                        )
+                        return None
+                    resid_sim_aug, _ = augment_with_evt(resid_sim, cfg, debug=cfg.debug_mode)
+                    simulated_returns = resid_sim * np.std(r)
 
-                    log_debug(mode, date, "INFO",
-                              f"{col}: {len(resid_sim)} résidus simulés, µ={np.mean(resid_sim):.6f}, σ={np.std(resid_sim):.6f}",
-                              col, log_dir=log_dir, debug=cfg.debug_mode)
-                    log_debug(mode, date, "INFO",
-                              f"{col}: {len(mix_rets)} rendements simulés (EVT mixés), µ={np.mean(mix_rets):.6f}, σ={np.std(mix_rets):.6f}",
-                              col, log_dir=log_dir, debug=cfg.debug_mode)
+                    diagnose_garch_outputs(
+                        asset_name, r.values, resid_values, resid_sim_aug,
+                        simulated_returns, date, mode, cfg, log_dir
+                    )
+                    plot_real_vs_simulated(
+                        r.values, resid_values, resid_sim_aug,
+                        simulated_returns, asset_name, date, mode, cfg
+                    )
 
-                    # === Diagnostics et visualisations
-                    diagnose_garch_outputs(str(col), r, resid, resid_sim, mix_rets, date, mode, cfg, log_dir)
-                    plot_real_vs_simulated(r, resid, resid_sim, mix_rets, col, date, mode, cfg)
+                    return {
+                        "asset": asset_name,
+                        "residuals": resid_values,
+                        "transform": transform,
+                        "returns": r.values,
+                    }
+                except Exception as exc:
+                    log_debug(mode, date, "ERROR", f"Erreur sur actif {asset_name}",
+                              exc=exc, log_dir=log_dir, debug=cfg.debug_mode)
+                    return None
 
-                    log_debug(mode, date, "SUCCESS",
-                              f"Simulation réussie ({len(mix_rets)} pts) pour {col}",
-                              col, log_dir=log_dir, debug=cfg.debug_mode)
-
-                    return col, mix_rets
-
-                except Exception as e:
-                    log_debug(mode, date, "ERROR", f"Erreur sur actif {col}", exc=e,
-                              log_dir=log_dir, debug=cfg.debug_mode)
-                    return None, None
-
-            # === Lancement en parallèle sur tous les actifs ===
-            results = Parallel(n_jobs=-1, backend="loky")(
+            asset_payloads = Parallel(n_jobs=-1, backend="loky")(
                 delayed(process_single_asset)(col) for col in rets.columns
             )
+            asset_payloads = [p for p in asset_payloads if p]
 
-            # === Collecte des résultats valides ===
-            simulated_all = {col: data for col, data in results if col is not None and data is not None}
-
-            # ==============================================================
-            # === COPULES R-VINE ==========================================
-            # ==============================================================
-            if simulated_all:
-                simulated_all = {k: v for k, v in simulated_all.items() if len(v) > 0}
-                if len(simulated_all) < 3:
-                    log_debug(mode, date, "WARN", "Moins de 3 séries valides après harmonisation",
-                              log_dir=log_dir, debug=cfg.debug_mode)
-                    continue
-
-                min_len = min(len(v) for v in simulated_all.values())
-                simulated_all = {k: np.asarray(v[:min_len]) for k, v in simulated_all.items()}
-                df_sim = pd.DataFrame(simulated_all)
-
-                copula = fit_vine_copula(df_sim, date, mode, cfg, log_dir, debug=cfg.debug_mode)
-                if copula:
-                    all_results[date] = copula
-            else:
-                log_debug(mode, date, "WARN", "Aucune simulation valide pour cette date",
+            if len(asset_payloads) < 3:
+                log_debug(mode, date, "WARN", "Moins de 3 séries valides après traitement",
                           log_dir=log_dir, debug=cfg.debug_mode)
+                continue
 
-        except Exception as e:
-            log_debug(mode, date, "FATAL", "Erreur critique dans process_period", exc=e,
-                      log_dir=log_dir, debug=cfg.debug_mode)
+            min_len = min(len(p["residuals"]) for p in asset_payloads)
+            trimmed_residuals = {
+                p["asset"]: p["residuals"][-min_len:] for p in asset_payloads
+            }
 
-    # === Sauvegarde finale de tous les modèles copule ===
+            residual_df = pd.DataFrame(trimmed_residuals)
+            copula = fit_vine_copula(residual_df, date, mode, cfg, log_dir, debug=cfg.debug_mode)
+            if copula is None:
+                continue
+
+            u_df = residual_df.rank(axis=0) / (len(residual_df) + 1)
+            compute_dependence_diagnostics(u_df, list(trimmed_residuals.keys()), date, mode, cfg)
+
+            u_sim = pd.DataFrame(
+                copula.simulate(cfg.num_scenarios),
+                columns=list(trimmed_residuals.keys())
+            )
+            for payload in asset_payloads:
+                asset = payload["asset"]
+                transform = payload["transform"]
+                sim_residuals = uniform_to_residual(u_sim[asset].values, transform)
+                sim_returns = sim_residuals * np.std(payload["returns"])
+                plot_density_comparison(
+                    payload["returns"], sim_returns, asset, date, mode, cfg
+                )
+
+            all_results[date] = {
+                "copula": copula,
+                "residuals": residual_df,
+            }
+
+        except Exception as exc:
+            log_debug(mode, date, "FATAL", "Erreur critique dans process_period",
+                      exc=exc, log_dir=log_dir, debug=cfg.debug_mode)
+
     out_file = os.path.join(data_dir, f"copulas_{mode}.pkl")
     with open(out_file, "wb") as f:
         pickle.dump(all_results, f)
 
-    log_debug(mode, datetime.now(), "SUCCESS",
-              f"Copules {mode.upper()} terminées ({len(all_results)} dates traitées)",
-              log_dir=log_dir, debug=cfg.debug_mode)
+    log_debug(
+        mode, datetime.now(), "SUCCESS",
+        f"Copules {mode.upper()} terminées ({len(all_results)} dates traitées)",
+        log_dir=log_dir, debug=cfg.debug_mode
+    )
 
 # ==========================================================
 # === DIAGNOSTIC DES SORTIES GARCH / EVT ===================
 # ==========================================================
-def diagnose_garch_outputs(asset, rets, resid, resid_sim, mix_rets, date, period, cfg, log_dir):
+def diagnose_garch_outputs(asset, rets, resid, resid_sim, sim_returns, date, period, cfg, log_dir):
     """
     Génère un rapport texte + figure de comparaison des moments statistiques
     entre les rendements réels, les résidus et les simulations (GARCH + EVT).
@@ -644,11 +762,13 @@ def diagnose_garch_outputs(asset, rets, resid, resid_sim, mix_rets, date, period
         "Rendements réels": rets,
         "Résidus standardisés": resid,
         "Résidus simulés (GARCH)": resid_sim,
-        "Rendements simulés (EVT)": mix_rets
+        "Rendements simulés": sim_returns,
     }
 
     report_lines = []
-    report_lines.append(f"=== Diagnostic GARCH/EVT — {asset} ({period.upper()}) {date.strftime('%Y-%m-%d')} ===\n")
+    report_lines.append(
+        f"=== Diagnostic GARCH — {asset} ({period.upper()}) {date.strftime('%Y-%m-%d')} ===\n"
+    )
 
     stats_summary = []
     for name, data in stats_dict.items():
@@ -677,8 +797,9 @@ def diagnose_garch_outputs(asset, rets, resid, resid_sim, mix_rets, date, period
 
     # === 2. Sauvegarde du rapport texte
     os.makedirs(os.path.join(log_dir, "garch_diagnostics"), exist_ok=True)
+    safe_asset = sanitize_name(asset)
     report_path = os.path.join(log_dir, "garch_diagnostics",
-                               f"diag_{asset}_{period}_{date.strftime('%Y%m%d')}.txt")
+                               f"diag_{safe_asset}_{period}_{date.strftime('%Y%m%d')}.txt")
     with open(report_path, "w", encoding="utf-8") as f:
         f.write("\n".join(report_lines))
     log_debug(period, date, "SUCCESS", f"Rapport diagnostique sauvegardé : {report_path}",
@@ -704,7 +825,7 @@ def diagnose_garch_outputs(asset, rets, resid, resid_sim, mix_rets, date, period
     plt.grid(alpha=0.3)
 
     fig_path = os.path.join(cfg.copula_output_dir,
-                            f"density_compare_{asset}_{period}_{date.strftime('%Y%m%d')}.png")
+                            f"density_compare_{safe_asset}_{period}_{date.strftime('%Y%m%d')}.png")
     plt.savefig(fig_path, dpi=300, bbox_inches="tight")
     plt.close()
 
@@ -718,7 +839,7 @@ def diagnose_garch_outputs(asset, rets, resid, resid_sim, mix_rets, date, period
 # ==========================================================
 # === COMPARAISON VISUELLE : RÉELS vs SIMULÉS ==============
 # ==========================================================
-def plot_real_vs_simulated(rets, resid, resid_sim, mix_rets, asset, date, period, cfg):
+def plot_real_vs_simulated(rets, resid, resid_sim, sim_returns, asset, date, period, cfg):
     """
     Crée un graphique 2x2 comparant les distributions :
     - Rendements réels
@@ -734,7 +855,7 @@ def plot_real_vs_simulated(rets, resid, resid_sim, mix_rets, asset, date, period
         (rets, "Rendements réels"),
         (resid, "Résidus standardisés"),
         (resid_sim, "Résidus simulés (GARCH)"),
-        (mix_rets, "Rendements simulés (EVT)")
+        (sim_returns, "Rendements simulés"),
     ]
 
     for ax, (data, title) in zip(axes, datasets):
@@ -752,11 +873,101 @@ def plot_real_vs_simulated(rets, resid, resid_sim, mix_rets, asset, date, period
                  fontsize=12, fontweight="bold")
     fig.tight_layout(rect=[0, 0, 1, 0.95])
 
+    safe_asset = sanitize_name(asset)
     out_path = os.path.join(cfg.copula_output_dir,
-                            f"dist_compare_{asset}_{period}_{date.strftime('%Y%m%d')}.png")
+                            f"dist_compare_{safe_asset}_{period}_{date.strftime('%Y%m%d')}.png")
     plt.savefig(out_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
     return out_path
+
+
+def plot_density_comparison(real_returns, simulated_returns, asset, date, period, cfg):
+    """
+    Histogrammes côte à côte + KDE pour comparer rendements réels vs simulés.
+    """
+    os.makedirs(cfg.copula_output_dir, exist_ok=True)
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    ax.hist(real_returns, bins=40, density=True, alpha=0.6, label="Réel", color="#1f77b4")
+    ax.hist(simulated_returns, bins=40, density=True, alpha=0.4, label="Simulé", color="#ff7f0e")
+
+    try:
+        x = np.linspace(
+            min(np.min(real_returns), np.min(simulated_returns)),
+            max(np.max(real_returns), np.max(simulated_returns)),
+            400,
+        )
+        ax.plot(x, st.gaussian_kde(real_returns)(x), color="#1f77b4", lw=1.5)
+        ax.plot(x, st.gaussian_kde(simulated_returns)(x), color="#ff7f0e", lw=1.5)
+    except Exception:
+        pass
+
+    ax.set_title(
+        f"Densités rendements — {asset} ({period.upper()}) {pd.Timestamp(date).date()}",
+        fontsize=11,
+        fontweight="bold",
+    )
+    ax.legend()
+    ax.grid(alpha=0.3)
+
+    safe_asset = sanitize_name(asset)
+    out_path = os.path.join(
+        cfg.copula_output_dir,
+        f"density_returns_{safe_asset}_{period}_{pd.Timestamp(date).strftime('%Y%m%d')}.png",
+    )
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def compute_dependence_diagnostics(u_df: pd.DataFrame, tickers: list, date, period, cfg):
+    """
+    Calcule les matrices τ de Kendall + p-values (tests d'indépendance) et les sauvegarde.
+    """
+    os.makedirs(cfg.copula_output_dir, exist_ok=True)
+    tau_matrix = u_df.corr(method="kendall")
+    tau_path = os.path.join(
+        cfg.copula_output_dir,
+        f"kendall_tau_{period}_{pd.Timestamp(date).strftime('%Y%m%d')}.csv",
+    )
+    tau_matrix.to_csv(tau_path)
+
+    records = []
+    for i in range(len(tickers)):
+        for j in range(i + 1, len(tickers)):
+            tau, pval = st.kendalltau(u_df.iloc[:, i], u_df.iloc[:, j])
+            records.append(
+                {
+                    "Asset_i": tickers[i],
+                    "Asset_j": tickers[j],
+                    "Tau": tau,
+                    "p_value": pval,
+                }
+            )
+
+    dep_df = pd.DataFrame(records)
+    dep_path = os.path.join(
+        cfg.copula_output_dir,
+        f"dependence_tests_{period}_{pd.Timestamp(date).strftime('%Y%m%d')}.csv",
+    )
+    dep_df.to_csv(dep_path, index=False)
+
+    log_debug(
+        period,
+        date,
+        "INFO",
+        f"Matrice τ sauvegardée : {tau_path}",
+        log_dir=cfg.copula_log_dir,
+        debug=cfg.debug_mode,
+    )
+    log_debug(
+        period,
+        date,
+        "INFO",
+        f"Tests de dépendance sauvegardés : {dep_path}",
+        log_dir=cfg.copula_log_dir,
+        debug=cfg.debug_mode,
+    )
 
 # ==========================================================
 # === FUSION DES DIAGNOSTICS PAR PÉRIODE ===================
@@ -805,4 +1016,3 @@ if __name__ == "__main__":
 
     print("\n🎯 Terminé :", datetime.now() - start)
     print("📊 Copules générées pour toutes les fréquences.\n")
-
